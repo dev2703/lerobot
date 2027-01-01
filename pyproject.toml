@@ -290,6 +290,7 @@ praxis = ["lerobot[transformers-dep]"]
 # Features
 # Remote inference transport and serialization.
 remote = ["eclipse-zenoh>=1.9.0,<1.11.0", "msgpack>=1.1.0,<2.0.0"]
+remote_teleop = ["fastapi<1.0", "uvicorn[standard]>=0.30.0,<1.0", "lerobot[kinematics]"]
 peft = ["lerobot[transformers-dep]", "lerobot[peft-dep]"]
 
 # Annotation pipeline (lerobot-annotate). The only backend is ``openai``,
@@ -384,6 +385,7 @@ all = [
     "lerobot[cosmos3]",
     "lerobot[praxis]",
     "lerobot[remote]",
+    "lerobot[remote_teleop]",
     "lerobot[dev]",
     "lerobot[test]",
     "lerobot[video_benchmark]",
@@ -422,6 +424,7 @@ lerobot-setup-can="lerobot.scripts.lerobot_setup_can:main"
 lerobot-annotate="lerobot.scripts.lerobot_annotate:main"
 lerobot-rollout="lerobot.scripts.lerobot_rollout:main"
 lerobot-policy-server="lerobot.scripts.lerobot_policy_server:main"
+lerobot-remote-teleop="lerobot.scripts.lerobot_remote_teleop:main"
 lerobot-score="lerobot.scripts.lerobot_score:main"
 
 # ---------------- Tool Configurations ----------------
@@ -442,7 +445,7 @@ explicit = true
 torchcodec = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'arm64')" }]
 
 [tool.setuptools.package-data]
-lerobot = ["sim/integrations/*.json", "annotations/steerable_pipeline/prompts/*.txt", "configs/recipes/*.yaml"]
+lerobot = ["sim/integrations/*.json", "annotations/steerable_pipeline/prompts/*.txt", "configs/recipes/*.yaml", "remote_teleop/static/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -196,6 +196,8 @@ _pygame_available = is_package_available("pygame-ce", import_name="pygame")
 _matplotlib_available = is_package_available("matplotlib")
 _qwen_vl_utils_available = is_package_available("qwen-vl-utils", import_name="qwen_vl_utils")
 _grpc_available = is_package_available("grpcio", import_name="grpc")
+_fastapi_available = is_package_available("fastapi")
+_uvicorn_available = is_package_available("uvicorn")
 _wallx_deps_available = _transformers_available and _peft_available and _qwen_vl_utils_available
 
 
