@@ -537,8 +537,12 @@ def test_homing_reaches_home(make_session):
     )
     wait_for(lambda: session.get_status().joints_deg["shoulder_pan"] > 10.0, timeout=0.3)
     assert session.go_home("a")[0]
-    wait_for(lambda: session.get_status().mode == ControlMode.IDLE)
-    assert max_delta(session.get_status().joints_deg, HOME) < 0.5
+    wait_for(
+        lambda: (
+            session.get_status().mode == ControlMode.IDLE
+            and max_delta(session.get_status().joints_deg, HOME) < 0.5
+        )
+    )
 
 
 def test_homing_does_not_leap_after_a_stalled_loop(make_session):

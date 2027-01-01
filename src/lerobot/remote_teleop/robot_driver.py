@@ -374,7 +374,7 @@ class DryRunArmDriver:
 
     def _canvas(self, title: str) -> np.ndarray:
         """Create a gridded RGB canvas with a title and timestamp."""
-        frame = np.full((self._height, self._width, 3), (18, 22, 30), dtype=np.uint8)
+        frame: np.ndarray = np.full((self._height, self._width, 3), (18, 22, 30), dtype=np.uint8)
         for x in range(0, self._width, 40):
             cv2.line(frame, (x, 0), (x, self._height), (34, 40, 52), 1)
         for y in range(0, self._height, 40):
