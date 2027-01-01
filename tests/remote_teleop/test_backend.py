@@ -716,16 +716,37 @@ def test_recorder_saves_discards_and_reopens(tmp_path, monkeypatch):
     assert recorder.discard_episode()[0]
     assert recorder.get_status().episode_frames == 0
 
-    pushed = []
-    monkeypatch.setattr(LeRobotDataset, "push_to_hub", lambda self, **kwargs: pushed.append(self.repo_id))
-    assert recorder.push_to_hub()[0]
-    wait_for(lambda: not recorder.get_status().pushing, timeout=60)
-    assert pushed == [config.dataset_repo_id]
-
-    # Recording after a push reopens the finalized dataset.
-    record(recorder, driver, 3)
-    save(recorder)
-    assert recorder.get_status().episodes_saved == 2
+    pushed: list[tuple[str, bool | None]] = []
+    monkeypatch.setattr(
+        LeRobotDataset,
+        "push_to_hub",
+        lambda self, **kwargs: pushed.append((self.repo_id, kwargs.get("private"))),
+    )
+    if config.dataset_repo_id.startswith("local/"):
+        ok, msg = recorder.push_to_hub()
+        assert not ok and "local/" in msg
+        # Switch to a Hub-shaped repo ID to verify private=True upload.
+        hub_repo = "tester/so101_remote_test"
+        record(recorder, driver, 3, repo_id=hub_repo)
+        save(recorder)
+        assert recorder.push_to_hub()[0]
+        wait_for(lambda: not recorder.get_status().pushing, timeout=60)
+        assert pushed == [(hub_repo, True)]
+        # Verify the finalized dataset on disk is readable without close().
+        hub_root = tmp_path / "datasets" / hub_repo
+        assert LeRobotDataset(hub_repo, root=hub_root).meta.total_episodes == 1
+        # Switch back to continue the original dataset.
+        record(recorder, driver, 3, repo_id=config.dataset_repo_id)
+        save(recorder)
+        assert recorder.get_status().episodes_saved == 3
+    else:
+        assert recorder.push_to_hub()[0]
+        wait_for(lambda: not recorder.get_status().pushing, timeout=60)
+        assert pushed == [(config.dataset_repo_id, True)]
+        # Recording after a push reopens the finalized dataset.
+        record(recorder, driver, 3)
+        save(recorder)
+        assert recorder.get_status().episodes_saved == 2
     recorder.close()
 
     root = tmp_path / "datasets" / config.dataset_repo_id
@@ -755,3 +776,59 @@ def test_session_records_episode(make_session):
     assert session.record_save("a")[0]
     wait_for(lambda: not session.get_status().recorder.busy, timeout=120)
     assert session.get_status().recorder.episodes_saved == 1
+
+
+def test_estop_preserves_gripper_and_does_not_relatch_sag(make_session):
+    session = make_session()
+    session.acquire_lease("a")
+    deadline = time.monotonic() + 0.6
+    while time.monotonic() < deadline and session.get_status().joints_deg["gripper"] > 35.0:
+        assert session.submit_joints_command(
+            "a", TeleopJointsCommand(active=True, targets_deg={"gripper": 10.0})
+        )
+        time.sleep(0.05)
+    # Simulate an object blocking the jaws at 30% while goal stays at 10%.
+    with session._lock:
+        session._held["gripper"] = 10.0
+        session._measured["gripper"] = 30.0
+        session.driver._joints["gripper"] = 30.0
+    status = session.trigger_estop("bystander")
+    assert status.mode == ControlMode.ESTOP_HOLD
+    with session._lock:
+        held_after_first = dict(session._held)
+        assert held_after_first["gripper"] == pytest.approx(10.0)
+        session._measured["shoulder_pan"] = 15.0
+        session.driver._joints["shoulder_pan"] = 15.0
+    # Second E-STOP while already holding must not ratchet sagged readings.
+    session.trigger_estop("bystander")
+    with session._lock:
+        assert session._held["shoulder_pan"] == pytest.approx(held_after_first["shoulder_pan"])
+        assert session._held["gripper"] == pytest.approx(10.0)
+
+
+def test_stale_jpeg_returns_none_after_outage(make_session):
+    session = make_session()
+    wait_for(lambda: session.get_latest_jpeg("top_view") is not None)
+    with session._jpeg_lock:
+        data, _ = session._jpegs["top_view"]
+        session._jpegs["top_view"] = (data, time.monotonic() - 10.0)
+    assert session.get_latest_jpeg("top_view") is None
+
+
+def test_policy_takeover_from_joints_tab(make_session):
+    session = make_session(policy_fn=policy_toward(35.0))
+    session.acquire_lease("a")
+    assert session.policy_start("a")[0]
+    wait_for(lambda: session.get_status().policy.steps_executed >= 2)
+    with session._lock:
+        session._held["gripper"] = 12.0
+        session._measured["gripper"] = 28.0
+    assert session.submit_joints_command(
+        "a", TeleopJointsCommand(active=True, targets_deg={"shoulder_pan": 20.0})
+    )
+    status = session.get_status()
+    assert status.mode == ControlMode.TELEOP_JOINTS
+    assert status.policy.takeover_occurred is True
+    assert status.policy.running is False
+    with session._lock:
+        assert session._held["gripper"] == pytest.approx(12.0)

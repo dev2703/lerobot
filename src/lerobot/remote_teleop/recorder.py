@@ -26,12 +26,12 @@ import numpy as np
 
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_STR
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
-from lerobot.utils.import_utils import _datasets_available
+from lerobot.utils.import_utils import _av_available, _datasets_available
 
 from .config import RemoteTeleopConfig
 from .protocol import RecorderStatus
 
-if TYPE_CHECKING or _datasets_available:
+if TYPE_CHECKING or (_datasets_available and _av_available):
     from lerobot.datasets import LeRobotDataset
 else:
     LeRobotDataset = None
@@ -87,6 +87,7 @@ class EpisodeRecorder:
         self._last_error: str | None = None
         self._save_thread: threading.Thread | None = None
         self._push_thread: threading.Thread | None = None
+        self._closed = False
 
     def _root_for(self, repo_id: str) -> Path:
         """Directory holding the dataset ``repo_id``."""
@@ -145,6 +146,8 @@ class EpisodeRecorder:
         if LeRobotDataset is None:
             return self._fail("Recording needs the dataset extra: pip install 'lerobot[dataset]'")
         with self._lock:
+            if self._closed:
+                return False, "Recorder is shutting down"
             if self._recording:
                 return False, "Already recording"
             if self._busy or self._pushing:
@@ -218,6 +221,8 @@ class EpisodeRecorder:
             Tuple ``(accepted, message)``.
         """
         with self._lock:
+            if self._closed:
+                return False, "Recorder is shutting down"
             if self._busy or self._pushing:
                 return False, "Recorder is busy saving or pushing"
             self._recording = False
@@ -237,7 +242,11 @@ class EpisodeRecorder:
         try:
             # A process pool is unsafe to spawn from a multithreaded server, so encode serially.
             self._dataset.save_episode(parallel_encoding=False)
+            # Finalize after every episode so saved data stays readable even after SIGTERM/crash.
+            self._dataset.finalize()
+            finalized = True
         except Exception as error:
+            finalized = False
             logger.exception("Could not save the episode")
             error_message = f"Could not save episode: {error}"
             try:
@@ -247,6 +256,8 @@ class EpisodeRecorder:
         with self._lock:
             if error_message is None:
                 self._episodes_saved += 1
+            if finalized:
+                self._finalized = True
             self._last_error = error_message
             self._episode_frames = 0
             self._busy = False
@@ -276,17 +287,32 @@ class EpisodeRecorder:
                 self._busy = False
         return True, "Episode discarded"
 
+    def stop_on_error(self, reason: str) -> None:
+        """Stop active recording and surface ``reason`` without dropping buffered frames."""
+        with self._lock:
+            if not self._recording:
+                return
+            self._recording = False
+            self._last_error = reason
+
     def push_to_hub(self) -> tuple[bool, str]:
-        """Finalize the dataset and upload it on a background thread.
+        """Finalize the dataset and upload it privately on a background thread.
 
         Returns:
             Tuple ``(accepted, message)``.
         """
         with self._lock:
+            if self._closed:
+                return False, "Recorder is shutting down"
             if self._recording:
                 return False, "Save or discard the current episode first"
             if self._busy or self._pushing:
                 return False, "Recorder is busy saving or pushing"
+            if self._repo_id.startswith("local/"):
+                return (
+                    False,
+                    "Cannot push a 'local/' dataset repo_id; record under '<hf_username>/<dataset>' first",
+                )
             if self._dataset is None or self._dataset.meta.total_episodes == 0:
                 return False, "No saved episodes to push"
             self._pushing = True
@@ -296,18 +322,19 @@ class EpisodeRecorder:
         return True, f"Pushing {self._repo_id} to the Hugging Face Hub"
 
     def _push(self) -> None:
-        """Finalize and upload the dataset."""
+        """Finalize and upload the dataset as a private Hub repository."""
         assert self._dataset is not None
         error_message = None
         try:
             self._dataset.finalize()
-            self._finalized = True
-            self._dataset.push_to_hub()
+            with self._lock:
+                self._finalized = True
+            self._dataset.push_to_hub(private=True)
         except Exception as error:
             logger.exception("Could not push the dataset")
             error_message = f"Push failed: {error}"
         with self._lock:
-            self._last_push_status = error_message or f"Pushed {self._repo_id}"
+            self._last_push_status = error_message or f"Pushed {self._repo_id} (private)"
             self._last_error = error_message
             self._pushing = False
 
@@ -328,18 +355,26 @@ class EpisodeRecorder:
 
     def close(self) -> None:
         """Drop an unfinished episode, wait for a pending save, and finalize the dataset."""
-        if self._recording:
+        with self._lock:
+            self._closed = True
+            should_discard = self._recording or self._episode_frames > 0
+            save_thread = self._save_thread
+            push_thread = self._push_thread
+        if should_discard:
             self.discard_episode()
-        if self._save_thread is not None:
-            self._save_thread.join(timeout=_CLOSE_TIMEOUT_S)
-            if self._save_thread.is_alive():
+        if save_thread is not None:
+            save_thread.join(timeout=_CLOSE_TIMEOUT_S)
+            if save_thread.is_alive():
                 logger.warning("Episode is still encoding; leaving the dataset open for it to finish")
                 return
-        if self._push_thread is not None:
-            self._push_thread.join(timeout=5.0)
-            if self._push_thread.is_alive():
+        if push_thread is not None:
+            push_thread.join(timeout=5.0)
+            if push_thread.is_alive():
                 logger.warning("Dataset push is still running and will be interrupted on exit")
                 return
-        if self._dataset is not None:
-            self._dataset.finalize()
-            self._finalized = True
+        with self._lock:
+            dataset = self._dataset
+        if dataset is not None:
+            dataset.finalize()
+            with self._lock:
+                self._finalized = True

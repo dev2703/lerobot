@@ -82,7 +82,9 @@ class RemoteTeleopSession:
         self.recorder = recorder or EpisodeRecorder(
             config, self.driver.action_features, self.driver.observation_features, self.driver.robot_type
         )
-        self._period = 1.0 / config.control_hz
+        self._period = 1.0 / max(config.control_hz, 1.0)
+        self._stream_period = 1.0 / max(config.stream_fps, 1.0)
+        self._frame_stale_after_s = max(1.5, 5.0 * self._stream_period)
         self._lock = threading.RLock()
         self._jpeg_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -114,7 +116,8 @@ class RemoteTeleopSession:
         self._policy_target: dict[str, float] | None = None
         self._policy_in_flight = False
         self._stream_frames: dict[str, np.ndarray] = {}
-        self._jpegs: dict[str, bytes] = {}
+        self._jpegs: dict[str, tuple[bytes, float]] = {}
+        self._camera_error_streak = 0
 
     def start(self) -> None:
         """Connect the arm and start the control, encoder, and policy threads."""
@@ -222,7 +225,7 @@ class RemoteTeleopSession:
     def _tick(self, now: float) -> None:
         """Advance one control step, then publish frames to the recorder, policy, and encoder."""
         recording = self.recorder.get_status().recording
-        stream_due = now - self._last_stream_s >= 1.0 / self.config.stream_fps
+        stream_due = now - self._last_stream_s >= self._stream_period
         with self._lock:
             if not self._connected:
                 return
@@ -252,9 +255,20 @@ class RemoteTeleopSession:
             frames = self.driver.read_frames()
         except Exception as error:
             logger.warning("Could not read camera frames: %s", error)
+            self._camera_error_streak += 1
             with self._lock:
                 self._last_error = f"Camera error: {error}"
+            if recording and self._camera_error_streak >= 15:
+                self.recorder.stop_on_error(
+                    f"Recording stopped after {self._camera_error_streak} consecutive camera errors: {error}"
+                )
             return
+        self._camera_error_streak = 0
+        with self._lock:
+            if self._last_error is not None and self._last_error.startswith(
+                ("Camera error:", "Control loop error:")
+            ):
+                self._last_error = None
         if stream_due:
             self._last_stream_s = now
             self._stream_frames = frames
@@ -285,7 +299,15 @@ class RemoteTeleopSession:
         elif self._mode == ControlMode.POLICY:
             self._advance_policy(dt_s)
         # The driver may shorten a step (e.g. a blocked arm); keep the command it really sent.
-        self._held.update(self.driver.send_joints_deg(self._held))
+        requested = dict(self._held)
+        sent = self.driver.send_joints_deg(self._held)
+        self._held.update(sent)
+        if self._mode == ControlMode.TELEOP_EE and any(
+            abs(sent[name] - requested[name]) > 1e-3
+            for name in sent
+            if name != "gripper" and name in requested
+        ):
+            self.ik_controller.sync_from_joints(self._held)
 
     def _advance_homing(self, dt_s: float) -> None:
         """Move one step along the homing interpolation."""
@@ -354,7 +376,7 @@ class RemoteTeleopSession:
                     continue
                 if encoded:
                     with self._jpeg_lock:
-                        self._jpegs[name] = buffer.tobytes()
+                        self._jpegs[name] = (buffer.tobytes(), time.monotonic())
 
     def get_status(self) -> TelemetrySnapshot:
         """Return a thread-safe snapshot of current session telemetry."""
@@ -384,9 +406,15 @@ class RemoteTeleopSession:
             )
 
     def get_latest_jpeg(self, cam_name: str) -> bytes | None:
-        """Return the latest encoded JPEG frame for ``cam_name``, or None."""
+        """Return the latest encoded JPEG frame for ``cam_name``, or None if missing or stale."""
         with self._jpeg_lock:
-            return self._jpegs.get(cam_name)
+            entry = self._jpegs.get(cam_name)
+        if entry is None:
+            return None
+        data, captured_at = entry
+        if time.monotonic() - captured_at > self._frame_stale_after_s:
+            return None
+        return data
 
     def list_cameras(self) -> list[str]:
         """Return names of all available camera streams."""
@@ -430,11 +458,14 @@ class RemoteTeleopSession:
         self.release_lease(client_id)
 
     def _enter_teleop(self, mode: ControlMode) -> None:
-        """Switch to a teleop mode without a jump. The caller holds ``_lock``."""
+        """Switch to a teleop mode without a jump or dropping grip force. The caller holds ``_lock``."""
         if self._mode != mode:
             if self._mode == ControlMode.POLICY:
+                prev_gripper = self._held.get("gripper")
                 self.policy_runner.stop(takeover=True)
                 self._held = self._read_joints_or_cached()
+                if prev_gripper is not None:
+                    self._held["gripper"] = prev_gripper
             if mode == ControlMode.TELEOP_EE:
                 self.ik_controller.sync_from_joints(self._held)
             self._set_mode(mode)
@@ -502,14 +533,21 @@ class RemoteTeleopSession:
             logger.warning("E-STOP triggered by %s", client_id or "unknown client")
             self._estop_active = True
             if self._connected:
-                self._held = self._read_joints_or_cached()
-                if self._mode != ControlMode.TORQUE_OFF:
-                    self._set_mode(ControlMode.ESTOP_HOLD)
-                    try:
-                        self.driver.send_joints_deg(self._held)
-                    except Exception as error:
-                        logger.exception("Could not command the E-STOP hold pose")
-                        self._last_error = f"E-STOP hold command failed: {error}"
+                if self._mode == ControlMode.ESTOP_HOLD:
+                    # Keep the already-latched hold pose so repeated E-STOPs do not ratchet sag.
+                    pass
+                else:
+                    prev_gripper = self._held.get("gripper") if self._mode != ControlMode.TORQUE_OFF else None
+                    self._held = self._read_joints_or_cached()
+                    if prev_gripper is not None:
+                        self._held["gripper"] = prev_gripper
+                    if self._mode != ControlMode.TORQUE_OFF:
+                        self._set_mode(ControlMode.ESTOP_HOLD)
+                        try:
+                            self.driver.send_joints_deg(self._held)
+                        except Exception as error:
+                            logger.exception("Could not command the E-STOP hold pose")
+                            self._last_error = f"E-STOP hold command failed: {error}"
             # Last, so that the hold is already in place whatever the policy does.
             self.policy_runner.stop()
         return self.get_status()
@@ -528,7 +566,8 @@ class RemoteTeleopSession:
                 return False, _NO_LEASE
             if not self._estop_active:
                 return True, "E-STOP is not active"
-            self.ik_controller.sync_from_joints(self._read_joints_or_cached())
+            if self._connected and self._measured:
+                self.ik_controller.sync_from_joints(self._read_joints_or_cached())
             self._estop_active = False
             if self._mode == ControlMode.ESTOP_HOLD:
                 self._set_mode(ControlMode.IDLE)
@@ -561,12 +600,13 @@ class RemoteTeleopSession:
                     self._measured = dict(self._held)
                     self.ik_controller.sync_from_joints(self._held)
                     self.driver.set_torque(True)
-                    self.driver.send_joints_deg(self._held)
                     self._set_mode(ControlMode.ESTOP_HOLD if self._estop_active else ControlMode.IDLE)
+                    self.driver.send_joints_deg(self._held)
                 else:
                     self.policy_runner.stop()
-                    self._set_mode(ControlMode.TORQUE_OFF)
+                    self._halt_motion()
                     self.driver.set_torque(False)
+                    self._set_mode(ControlMode.TORQUE_OFF)
             except Exception as error:
                 logger.exception("Could not change motor torque")
                 self._last_error = f"Could not change motor torque: {error}"
@@ -611,26 +651,38 @@ class RemoteTeleopSession:
         self, client_id: str, task: str | None = None, repo_id: str | None = None
     ) -> tuple[bool, str]:
         """Start recording a new joint-space dataset episode."""
-        if not self.has_lease(client_id):
-            return False, _NO_LEASE
+        with self._lock:
+            if self._lease_holder != client_id:
+                return False, _NO_LEASE
+            if not self._connected:
+                return False, "Robot is not connected"
         return self.recorder.start_episode(task=task, repo_id=repo_id)
 
     def record_save(self, client_id: str) -> tuple[bool, str]:
         """Stop and save the active episode buffer to disk."""
-        if not self.has_lease(client_id):
-            return False, _NO_LEASE
+        with self._lock:
+            if self._lease_holder != client_id:
+                return False, _NO_LEASE
+            if not self._connected:
+                return False, "Robot is not connected"
         return self.recorder.save_episode()
 
     def record_discard(self, client_id: str) -> tuple[bool, str]:
         """Stop and discard the active episode buffer."""
-        if not self.has_lease(client_id):
-            return False, _NO_LEASE
+        with self._lock:
+            if self._lease_holder != client_id:
+                return False, _NO_LEASE
+            if not self._connected:
+                return False, "Robot is not connected"
         return self.recorder.discard_episode()
 
     def record_push_to_hub(self, client_id: str) -> tuple[bool, str]:
         """Finalize and push the local dataset to Hugging Face Hub in the background."""
-        if not self.has_lease(client_id):
-            return False, _NO_LEASE
+        with self._lock:
+            if self._lease_holder != client_id:
+                return False, _NO_LEASE
+            if not self._connected:
+                return False, "Robot is not connected"
         return self.recorder.push_to_hub()
 
     def policy_load(self, client_id: str, policy_path: str) -> tuple[bool, str]:
@@ -652,6 +704,10 @@ class RemoteTeleopSession:
             started, message = self.policy_runner.start(task)
             if started:
                 self._watchdog_tripped = False
+                self._epoch += 1
+                self._policy_request = None
+                self._policy_result = None
+                self._policy_target = None
                 self._set_mode(ControlMode.POLICY)
             return started, message
 

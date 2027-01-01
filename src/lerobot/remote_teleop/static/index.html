@@ -238,11 +238,11 @@
   </div>
 
   <!-- PIN Authentication Modal -->
-  <div id="pin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+  <div id="pin-modal" class="modal-backdrop modal-pin hidden" role="dialog" aria-modal="true" aria-labelledby="pin-title">
     <form id="pin-form" class="modal-card">
       <h2 id="pin-title">SO-101 Teleop Access</h2>
       <p class="modal-desc">Enter the session access PIN to view streams and control the arm.</p>
-      <input id="pin-input" type="password" inputmode="numeric" class="text-input mono" placeholder="Enter PIN" autocomplete="off" required>
+      <input id="pin-input" type="password" inputmode="text" class="text-input mono" placeholder="Enter PIN" autocomplete="off" required>
       <p id="pin-error" class="modal-error hidden">Invalid PIN. Please try again.</p>
       <button type="submit" class="btn btn-primary btn-block">Unlock Console</button>
     </form>

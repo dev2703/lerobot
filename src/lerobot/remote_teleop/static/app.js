@@ -45,8 +45,10 @@
   let wsReconnectDelay = 500;
   let wsReconnectTimer = null;
   let pingTimer = null;
+  let staleWsTimer = null;
   let teleopTimer = null;
   let takeoverTimer = null;
+  let estopUnconfirmed = false;
   let fieldsSeeded = false;
 
   // Dead-man input state
@@ -204,18 +206,28 @@
     }
   }
 
-  async function apiRequest(path, method = "GET", body = null, pinOverride = null) {
+  async function apiRequest(path, method = "GET", body = null, pinOverride = null, timeoutMs = 4000) {
     const headers = {};
     const activePin = pinOverride !== null ? pinOverride : pin;
     if (activePin) {
       headers["X-Teleop-Pin"] = activePin;
     }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     const opts = { method, headers };
+    if (controller) {
+      opts.signal = controller.signal;
+    }
     if (body !== null) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
-    const resp = await fetch(path, opts);
+    let resp;
+    try {
+      resp = await fetch(path, opts);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (resp.status === 401 && pinOverride === null) {
       handleUnauthorized();
       throw new Error("Unauthorized");
@@ -287,6 +299,10 @@
       clearInterval(pingTimer);
       pingTimer = null;
     }
+    if (staleWsTimer) {
+      clearInterval(staleWsTimer);
+      staleWsTimer = null;
+    }
     if (ws) {
       const old = ws;
       ws = null;
@@ -320,20 +336,30 @@
     const socket = new WebSocket(url);
     ws = socket;
 
+    let lastTelemetryAt = Date.now();
     socket.onopen = () => {
       if (ws !== socket) return;
       wsReconnectDelay = 500;
+      lastTelemetryAt = Date.now();
       setWsBadge("connected", "LIVE");
+      syncVideoStreams(true);
       if (pingTimer) clearInterval(pingTimer);
       pingTimer = setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping", t: performance.now() }));
         }
       }, PING_INTERVAL_MS);
+      if (staleWsTimer) clearInterval(staleWsTimer);
+      staleWsTimer = setInterval(() => {
+        if (ws === socket && socket.readyState === WebSocket.OPEN && Date.now() - lastTelemetryAt > 2500) {
+          socket.close();
+        }
+      }, 1000);
     };
 
     socket.onmessage = (event) => {
       if (ws !== socket) return;
+      lastTelemetryAt = Date.now();
       let msg = null;
       try {
         msg = JSON.parse(event.data);
@@ -355,6 +381,10 @@
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
+      }
+      if (staleWsTimer) {
+        clearInterval(staleWsTimer);
+        staleWsTimer = null;
       }
       setWsBadge("disconnected", "OFFLINE");
       if (ev.code === 4401) {
@@ -389,6 +419,10 @@
   }
 
   function detachImage(img) {
+    if (img._retryTimer) {
+      clearTimeout(img._retryTimer);
+      img._retryTimer = null;
+    }
     if (img.getAttribute("src") !== null || img.dataset.cam) {
       img.src = "";
       img.removeAttribute("src");
@@ -396,10 +430,31 @@
     }
   }
 
-  function attachImage(img, camName) {
-    if (img.dataset.cam === camName && img.getAttribute("src")) {
+  function attachImage(img, camName, force = false) {
+    if (!force && img.dataset.cam === camName && img.getAttribute("src")) {
       return;
     }
+    if (img._retryTimer) {
+      clearTimeout(img._retryTimer);
+      img._retryTimer = null;
+    }
+    const emptyEl = img === els.imgTop ? els.emptyTop : els.emptyWrist;
+    img.onerror = () => {
+      if (!authorized || document.hidden || img.dataset.cam !== camName) {
+        return;
+      }
+      emptyEl.textContent = "VIDEO STALE — RECONNECTING...";
+      emptyEl.classList.remove("hidden");
+      if (img._retryTimer) clearTimeout(img._retryTimer);
+      img._retryTimer = setTimeout(() => {
+        if (authorized && !document.hidden && img.dataset.cam === camName) {
+          attachImage(img, camName, true);
+        }
+      }, 1500);
+    };
+    img.onload = () => {
+      emptyEl.classList.add("hidden");
+    };
     const params = new URLSearchParams({ t: String(Date.now()) });
     if (pin) {
       params.set("pin", pin);
@@ -408,7 +463,7 @@
     img.src = `/video/${encodeURIComponent(camName)}?${params.toString()}`;
   }
 
-  function syncVideoStreams() {
+  function syncVideoStreams(force = false) {
     const showTop = camMode === "top" || camMode === "both";
     const showWrist = camMode === "wrist" || camMode === "both";
 
@@ -427,7 +482,7 @@
 
     if (showTop && top) {
       els.emptyTop.classList.add("hidden");
-      attachImage(els.imgTop, top);
+      attachImage(els.imgTop, top, force);
     } else {
       detachImage(els.imgTop);
       els.emptyTop.classList.toggle("hidden", !showTop);
@@ -435,7 +490,7 @@
 
     if (showWrist && wrist) {
       els.emptyWrist.classList.add("hidden");
-      attachImage(els.imgWrist, wrist);
+      attachImage(els.imgWrist, wrist, force);
     } else {
       detachImage(els.imgWrist);
       els.emptyWrist.classList.toggle("hidden", !showWrist);
@@ -477,7 +532,13 @@
     }
     els.watchdogBanner.classList.toggle("hidden", !snap.watchdog_tripped);
 
-    if (snap.last_error) {
+    if (snap.estop_active && estopUnconfirmed) {
+      estopUnconfirmed = false;
+    }
+    if (estopUnconfirmed) {
+      els.errorBanner.textContent = "E-STOP NOT CONFIRMED — CHECK CONNECTION";
+      els.errorBanner.classList.remove("hidden");
+    } else if (snap.last_error) {
       els.errorBanner.textContent = snap.last_error;
       els.errorBanner.classList.remove("hidden");
     } else {
@@ -580,6 +641,7 @@
   function sendEeFrame(activeOverride = null) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const active = activeOverride !== null ? activeOverride : isEeActive();
+    if (active && ws.bufferedAmount > 0) return;
     const payload = {
       type: "ee",
       active,
@@ -589,7 +651,7 @@
       pitch_vel: active ? eeState.pitchDir : 0,
       roll_vel: active ? eeState.rollDir : 0,
       gripper_vel: 0,
-      gripper_target: eeState.gripperTarget,
+      gripper_target: active && eeState.gripperActive ? eeState.gripperTarget : null,
       speed_scale: speedScale,
       client_ts_ms: Date.now(),
     };
@@ -599,11 +661,16 @@
   function sendJointsFrame(activeOverride = null) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const active = activeOverride !== null ? activeOverride : jointsState.draggingName !== null;
+    if (active && ws.bufferedAmount > 0) return;
+    const targets_deg =
+      active && jointsState.draggingName
+        ? { [jointsState.draggingName]: jointsState.targets[jointsState.draggingName] }
+        : {};
     ws.send(
       JSON.stringify({
         type: "joints",
         active,
-        targets_deg: { ...jointsState.targets },
+        targets_deg,
         client_ts_ms: Date.now(),
       })
     );
@@ -793,6 +860,7 @@
     els.eeGripperSlider.addEventListener("change", endGripper);
     els.eeGripperSlider.addEventListener("pointerup", endGripper);
     els.eeGripperSlider.addEventListener("pointercancel", endGripper);
+    els.eeGripperSlider.addEventListener("lostpointercapture", endGripper);
   }
 
   function setupTabsAndSelectors() {
@@ -831,9 +899,9 @@
     });
   }
 
-  async function runAction(path, body = { client_id: clientId }) {
+  async function runAction(path, body = { client_id: clientId }, timeoutMs = 4000) {
     try {
-      const res = await apiRequest(path, "POST", body);
+      const res = await apiRequest(path, "POST", body, null, timeoutMs);
       if (res.data && res.data.status) {
         applyTelemetry(res.data.status);
       }
@@ -842,9 +910,40 @@
         els.errorBanner.classList.remove("hidden");
       }
       return res;
-    } catch {
+    } catch (err) {
+      const detail = err && err.name === "AbortError" ? "Request timed out" : "Network error";
+      els.errorBanner.textContent = `${detail} (${path})`;
+      els.errorBanner.classList.remove("hidden");
       return null;
     }
+  }
+
+  async function triggerEstopWithRetry() {
+    zeroAllInputs(false);
+    estopUnconfirmed = true;
+    els.errorBanner.textContent = "E-STOP NOT CONFIRMED — CHECK CONNECTION";
+    els.errorBanner.classList.remove("hidden");
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: "estop" }));
+      } catch {
+        // REST fallback below handles delivery.
+      }
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const res = await apiRequest("/api/estop", "POST", { client_id: clientId }, null, 1500);
+        if (res.ok && res.data && res.data.status) {
+          estopUnconfirmed = false;
+          applyTelemetry(res.data.status);
+          return;
+        }
+      } catch {
+        // Retry promptly below.
+      }
+    }
+    els.errorBanner.textContent = "E-STOP NOT CONFIRMED — CHECK CONNECTION";
+    els.errorBanner.classList.remove("hidden");
   }
 
   function setupButtonsAndModals() {
@@ -852,18 +951,32 @@
     els.pinForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const candidate = els.pinInput.value.trim();
-      const res = await apiRequest("/api/auth/check", "GET", null, candidate);
+      let res = null;
+      try {
+        res = await apiRequest("/api/auth/check", "GET", null, candidate);
+      } catch {
+        els.pinError.textContent = "Cannot reach server. Check connection and try again.";
+        els.pinError.classList.remove("hidden");
+        return;
+      }
+      if (res.status === 429) {
+        els.pinError.textContent = "Too many attempts. Please wait a minute and try again.";
+        els.pinError.classList.remove("hidden");
+        return;
+      }
       if (res.data && res.data.authorized) {
         pin = candidate;
         sessionStorage.setItem("so101_pin", pin);
         els.pinInput.value = "";
+        els.pinError.textContent = "Invalid PIN. Please try again.";
         els.pinError.classList.add("hidden");
         els.pinModal.classList.add("hidden");
         authorized = true;
         await refreshStatusOnce();
         connectWebSocket();
-        syncVideoStreams();
+        syncVideoStreams(true);
       } else {
+        els.pinError.textContent = "Invalid PIN. Please try again.";
         els.pinError.classList.remove("hidden");
       }
     });
@@ -897,13 +1010,18 @@
       await runAction("/api/lease/acquire", { client_id: clientId, force: true });
     });
 
-    // Safety bar
-    els.btnEstop.addEventListener("click", async () => {
-      zeroAllInputs(false);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "estop" }));
+    // Safety bar (fire E-STOP immediately on pointerdown, with click kept for keyboard accessibility)
+    let lastEstopTriggerMs = 0;
+    els.btnEstop.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      lastEstopTriggerMs = Date.now();
+      triggerEstopWithRetry();
+    });
+    els.btnEstop.addEventListener("click", () => {
+      if (Date.now() - lastEstopTriggerMs < 600) {
+        return;
       }
-      await runAction("/api/estop", { client_id: clientId });
+      triggerEstopWithRetry();
     });
 
     els.btnClearEstop.addEventListener("click", () => {
@@ -942,7 +1060,17 @@
     });
     els.btnRecSave.addEventListener("click", () => runAction("/api/record/save"));
     els.btnRecDiscard.addEventListener("click", () => runAction("/api/record/discard"));
-    els.btnRecPush.addEventListener("click", () => runAction("/api/record/push"));
+    els.btnRecPush.addEventListener("click", () => {
+      const repoId = (telemetry && telemetry.recorder && telemetry.recorder.repo_id) || els.recRepo.value.trim();
+      if (
+        !window.confirm(
+          `Upload recorded camera footage for "${repoId}" to Hugging Face Hub as a PRIVATE dataset?`
+        )
+      ) {
+        return;
+      }
+      runAction("/api/record/push");
+    });
 
     // Policy tab
     els.btnPolLoad.addEventListener("click", () => {

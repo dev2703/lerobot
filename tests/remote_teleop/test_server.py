@@ -458,3 +458,78 @@ def test_websocket_telemetry_ping_commands_and_disconnect() -> None:
         assert session.ee_commands[0][1].vx == 0.5
         assert len(session.joint_commands) == 1
         assert session.joint_commands[0][1].targets_deg == {"shoulder_pan": 15.0}
+
+
+def test_cross_origin_ws_rejected() -> None:
+    session = FakeSessionController()
+    app = create_app(session, RemoteTeleopConfig())
+    with TestClient(app) as client:
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_info,
+            client.websocket_connect("/ws?client_id=evil", headers={"origin": "http://evil.example"}) as ws,
+        ):
+            ws.receive_json()
+        assert exc_info.value.code == 4403
+
+
+def test_pin_rate_limit_and_docs_hidden() -> None:
+    session = FakeSessionController()
+    app = create_app(session, RemoteTeleopConfig(pin="secret"))
+    with TestClient(app) as client:
+        assert client.get("/docs").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+        for _ in range(10):
+            assert client.get("/api/status", headers={"X-Teleop-Pin": "bad"}).status_code == 401
+        assert client.get("/api/status", headers={"X-Teleop-Pin": "bad"}).status_code == 429
+        assert client.get("/api/status", headers={"X-Teleop-Pin": "secret"}).status_code == 429
+
+
+def test_stale_ws_disconnect_keeps_reconnected_lease() -> None:
+    session = FakeSessionController()
+    app = create_app(session, RemoteTeleopConfig())
+    with TestClient(app) as client:
+        assert client.post("/api/lease/acquire", json={"client_id": "ios_1"}).status_code == 200
+        with client.websocket_connect("/ws?client_id=ios_1") as old_ws:
+            old_ws.receive_json()
+            with client.websocket_connect("/ws?client_id=ios_1") as new_ws:
+                new_ws.receive_json()
+                old_ws.close()
+                assert session.lease_holder == "ios_1"
+                assert "ios_1" not in session.disconnected_clients
+        assert session.lease_holder is None
+        assert "ios_1" in session.disconnected_clients
+
+
+def test_estop_not_blocked_by_slow_record_start() -> None:
+    import threading
+    import time
+
+    entered = threading.Event()
+    release = threading.Event()
+    session = FakeSessionController()
+
+    def slow_record_start(
+        client_id: str, task: str | None = None, repo_id: str | None = None
+    ) -> tuple[bool, str]:
+        entered.set()
+        release.wait(timeout=3.0)
+        return True, "done"
+
+    session.record_start = slow_record_start  # type: ignore[method-assign]
+    app = create_app(session, RemoteTeleopConfig())
+    with TestClient(app) as client:
+        assert client.post("/api/lease/acquire", json={"client_id": "op"}).status_code == 200
+        t = threading.Thread(
+            target=lambda: client.post("/api/record/start", json={"client_id": "op"}),
+            daemon=True,
+        )
+        t.start()
+        assert entered.wait(timeout=2.0)
+        t0 = time.monotonic()
+        resp = client.post("/api/estop", json={"client_id": "bystander"})
+        elapsed = time.monotonic() - t0
+        release.set()
+        t.join(timeout=3.0)
+        assert resp.status_code == 200
+        assert resp.json()["status"]["estop_active"] is True
+        assert elapsed < 1.0

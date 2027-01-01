@@ -21,7 +21,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+from fastapi.testclient import TestClient  # noqa: E402
 
 from lerobot.remote_teleop import (
     ALL_JOINT_NAMES,
@@ -305,6 +308,11 @@ def test_e2e_dataset_record_save_and_discard(tmp_path: Path) -> None:
         assert saved["recorder"]["last_error"] is None
         dataset_dir = tmp_path / "datasets" / config.dataset_repo_id
         assert dataset_dir.is_dir()
+        # Episode must already be finalized and readable on disk before session.stop().
+        from lerobot.datasets import LeRobotDataset
+
+        ds = LeRobotDataset(config.dataset_repo_id, root=dataset_dir)
+        assert ds.meta.total_episodes == 1
 
         # Record episode 2 and discard it.
         start2 = client.post(
@@ -319,3 +327,52 @@ def test_e2e_dataset_record_save_and_discard(tmp_path: Path) -> None:
         assert after_discard["recorder"]["recording"] is False
         assert after_discard["recorder"]["episode_frames"] == 0
         assert after_discard["recorder"]["episodes_saved"] == 1
+
+
+def test_sigint_with_open_mjpeg_stream_exits_cleanly() -> None:
+    import json
+    import signal
+    import subprocess
+    import sys
+    import urllib.request
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "lerobot.scripts.lerobot_remote_teleop",
+            "--dry-run",
+            "--host",
+            "127.0.0.1",
+            "--http-port",
+            "18766",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    stream = None
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:18766/api/status", timeout=1) as r:
+                    data = json.loads(r.read())
+                    if data.get("connected"):
+                        break
+            except Exception:
+                time.sleep(0.2)
+        else:
+            raise AssertionError("Server did not start in time")
+
+        stream = urllib.request.urlopen("http://127.0.0.1:18766/video/top_view", timeout=5)
+        assert stream.read(64)
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=6.0)
+        assert proc.returncode == 0
+    finally:
+        if stream is not None:
+            stream.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()

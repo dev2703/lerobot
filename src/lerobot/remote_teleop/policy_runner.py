@@ -20,6 +20,7 @@ import logging
 import math
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -134,7 +135,24 @@ class PolicyRunner:
                     "PEFT adapter checkpoints are not supported; merge the adapter first"
                 )
             cfg.device = device
-            cfg.pretrained_path = policy_path
+            cfg.pretrained_path = Path(policy_path)
+            expected_cams = {
+                key.removeprefix(f"{OBS_STR}.images.")
+                for key in (cfg.input_features or {})
+                if key.startswith(f"{OBS_STR}.images.")
+            }
+            configured_cams = {
+                name
+                for name, src in (("top_view", self._config.top_cam), ("wrist", self._config.wrist_cam))
+                if src
+            }
+            missing_cams = sorted(expected_cams - configured_cams)
+            if missing_cams:
+                logger.warning(
+                    "Policy expects camera(s) %s, which are not enabled (configured: %s)",
+                    missing_cams,
+                    sorted(configured_cams),
+                )
             # `make_policy` needs dataset or env metadata, so load the checkpoint's own class directly.
             policy = get_policy_class(cfg.type).from_pretrained(policy_path, config=cfg)
             policy.to(device)
@@ -247,6 +265,9 @@ class PolicyRunner:
             prompt = task or self._task
         try:
             with self._inference_lock:
+                with self._lock:
+                    if not self._running or rollout != self._rollout:
+                        return None
                 self._reset_if_needed()
                 targets = self._infer(obs, prompt)
         except Exception as error:

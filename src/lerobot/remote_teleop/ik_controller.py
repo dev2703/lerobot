@@ -269,7 +269,8 @@ class EEController:
         return lower, upper
 
     def _step_gripper(self, current: float, cmd: TeleopEECommand, dt_s: float) -> float:
-        """Advance the latched gripper position."""
+        """Advance the gripper from ``current`` without winding up past a blocked target."""
+        self.gripper_pos = current
         max_step = self.safety.gripper_speed_pct_s * dt_s
         if cmd.gripper_target is not None:
             self.gripper_pos += min(max(cmd.gripper_target - self.gripper_pos, -max_step), max_step)
@@ -326,6 +327,8 @@ class EEController:
         current = self._arm_vector(current_joints_deg)
         try:
             solution = self._kinematics.ik(current, position, rpy)
+            if not bool(np.all(np.isfinite(solution))):
+                return targets, self._pose(), True, "IK returned non-finite joint values"
             solution = np.clip(solution, *self._joint_bounds(current, len(ARM_JOINT_NAMES)))
             reached_position, reached_rpy = self._kinematics.fk(solution)
         except Exception as error:

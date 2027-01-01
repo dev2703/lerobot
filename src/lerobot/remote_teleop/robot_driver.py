@@ -144,6 +144,23 @@ class SO101ArmDriver:
     def connect(self) -> None:
         """Connect the arm, calibrating only when no calibration file exists."""
         has_calibration = bool(self._robot.calibration)
+        bus = self._robot.bus
+        orig_enable_torque = getattr(bus, "enable_torque", None)
+        synced_before_enable = False
+
+        def _sync_then_enable(*args: Any, **kwargs: Any) -> Any:
+            nonlocal synced_before_enable
+            if not synced_before_enable:
+                synced_before_enable = True
+                try:
+                    self._hold_present_position()
+                except Exception:
+                    logger.exception("Could not sync Goal_Position before enabling torque")
+            assert orig_enable_torque is not None
+            return orig_enable_torque(*args, **kwargs)
+
+        if callable(orig_enable_torque):
+            bus.enable_torque = _sync_then_enable
         try:
             self._robot.connect(calibrate=not has_calibration)
             if has_calibration and not self._robot.is_calibrated:
@@ -152,11 +169,14 @@ class SO101ArmDriver:
                     "`lerobot-calibrate` for this arm before relying on joint limits.",
                     self._robot.calibration_fpath,
                 )
-            # Connecting re-enables torque, so replace any goal left over from an earlier session.
+            # Keep Goal_Position matched to Present_Position if torque was already enabled.
             self._hold_present_position()
         except Exception:
             self.disconnect()
             raise
+        finally:
+            if callable(orig_enable_torque):
+                bus.enable_torque = orig_enable_torque
         self._torque_enabled = True
 
     def disconnect(self) -> None:
@@ -169,10 +189,16 @@ class SO101ArmDriver:
             logger.exception("Failed to disconnect the SO-101 follower cleanly")
         # A partial connection or a dead camera: close whatever is still open.
         if self._robot.bus.is_connected:
-            self._robot.bus.disconnect(False)
-        for camera in self._robot.cameras.values():
+            try:
+                self._robot.bus.disconnect(False)
+            except Exception:
+                logger.exception("Failed to disconnect the motor bus cleanly")
+        for name, camera in self._robot.cameras.items():
             if camera.is_connected:
-                camera.disconnect()
+                try:
+                    camera.disconnect()
+                except Exception:
+                    logger.exception("Failed to disconnect camera %s cleanly", name)
 
     @property
     def is_connected(self) -> bool:

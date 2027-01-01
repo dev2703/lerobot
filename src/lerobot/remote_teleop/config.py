@@ -29,8 +29,8 @@ ARM_JOINT_NAMES: tuple[str, ...] = (
 ALL_JOINT_NAMES: tuple[str, ...] = (*ARM_JOINT_NAMES, "gripper")
 
 DEFAULT_URDF_CANDIDATES: tuple[str, ...] = (
-    "experiments/claude_ik/SO101/so101_new_calib.urdf",
     "examples/phone_to_so100/SO101/so101_new_calib.urdf",
+    "experiments/claude_ik/SO101/so101_new_calib.urdf",
 )
 
 
@@ -131,7 +131,7 @@ class RemoteTeleopConfig:
     wrist_cam: str | None = "1"
     cam_width: int = 1280
     cam_height: int = 720
-    cam_fps: int = 25
+    cam_fps: int = 30
     stream_width: int = 640
     stream_height: int = 360
     stream_fps: float = 15.0

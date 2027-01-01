@@ -20,11 +20,14 @@ import asyncio
 import contextlib
 import hmac
 import json
+import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from lerobot.utils.import_utils import _fastapi_available, _uvicorn_available, require_package
 
@@ -100,6 +103,10 @@ if TYPE_CHECKING or _fastapi_available:
         task: str | None = None
 
 
+_PIN_WINDOW_S = 60.0
+_PIN_MAX_FAILURES = 10
+
+
 def _is_pin_authorized(expected_pin: str, provided_pin: str | None) -> bool:
     """Validate an optional access PIN in constant time."""
     if not expected_pin:
@@ -107,6 +114,16 @@ def _is_pin_authorized(expected_pin: str, provided_pin: str | None) -> bool:
     if provided_pin is None:
         return False
     return hmac.compare_digest(provided_pin.encode("utf-8"), expected_pin.encode("utf-8"))
+
+
+def _is_origin_allowed(origin: str | None, host: str | None) -> bool:
+    """Allow absent Origin (non-browser clients) or Origin matching the request Host."""
+    if not origin or not host:
+        return True
+    parsed = urlparse(origin)
+    if not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == host.lower()
 
 
 def _resolve_client_id(raw_client_id: str | None) -> str:
@@ -136,19 +153,48 @@ def create_app(
     """
     require_package("fastapi", extra="remote_teleop")
     expected_pin = config.pin or ""
+    shutdown_event = asyncio.Event()
+    ws_gen: dict[str, int] = {}
+    pin_failures: dict[str, deque[float]] = {}
+
+    def _is_rate_limited(client_ip: str) -> bool:
+        """Return True if ``client_ip`` exceeded the recent failed PIN limit."""
+        now = time.monotonic()
+        recent = pin_failures.get(client_ip)
+        if not recent:
+            return False
+        while recent and now - recent[0] > _PIN_WINDOW_S:
+            recent.popleft()
+        return len(recent) >= _PIN_MAX_FAILURES
+
+    def _record_pin_failure(client_ip: str) -> None:
+        """Record a failed PIN attempt for ``client_ip``."""
+        now = time.monotonic()
+        recent = pin_failures.setdefault(client_ip, deque())
+        while recent and now - recent[0] > _PIN_WINDOW_S:
+            recent.popleft()
+        recent.append(now)
+
+    def _clear_pin_failures(client_ip: str) -> None:
+        """Clear failed PIN history after a successful authentication."""
+        pin_failures.pop(client_ip, None)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         """Manage optional session lifecycle hooks around FastAPI startup and shutdown."""
         if manage_lifecycle:
-            session.start()
+            await asyncio.to_thread(session.start)
         try:
             yield
         finally:
+            shutdown_event.set()
             if manage_lifecycle:
-                session.stop()
+                await asyncio.to_thread(session.stop)
 
-    app = FastAPI(title="SO-101 Remote Teleop", lifespan=lifespan)
+    docs_kwargs: dict[str, str | None] = (
+        {"docs_url": None, "redoc_url": None, "openapi_url": None} if expected_pin else {}
+    )
+    app = FastAPI(title="SO-101 Remote Teleop", lifespan=lifespan, **docs_kwargs)
 
     def _extract_pin(
         x_teleop_pin: str | None = Header(default=None, alias="X-Teleop-Pin"),
@@ -157,13 +203,27 @@ def create_app(
         """Extract the access PIN from the ``X-Teleop-Pin`` header or ``pin`` query parameter."""
         return x_teleop_pin if x_teleop_pin else pin
 
-    def _require_auth(provided_pin: str | None = Depends(_extract_pin)) -> None:
-        """Reject unauthorized HTTP requests with HTTP 401 when PIN auth is enabled."""
+    def _client_ip_from_http(request: Request) -> str:
+        """Return the client IP address for HTTP PIN rate limiting."""
+        return request.client.host if request.client is not None else "unknown"
+
+    def _require_auth(request: Request, provided_pin: str | None = Depends(_extract_pin)) -> None:
+        """Reject unauthorized HTTP requests with HTTP 401/429 when PIN auth is enabled."""
+        if not expected_pin:
+            return
+        client_ip = _client_ip_from_http(request)
+        if _is_rate_limited(client_ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many invalid PIN attempts; try again later",
+            )
         if not _is_pin_authorized(expected_pin, provided_pin):
+            _record_pin_failure(client_ip)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing access PIN",
             )
+        _clear_pin_failures(client_ip)
 
     def _action_response(
         ok: bool,
@@ -196,20 +256,30 @@ def create_app(
         return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
 
     @app.get("/api/auth/check")
-    async def auth_check(provided_pin: str | None = Depends(_extract_pin)) -> dict[str, bool]:
+    def auth_check(request: Request, provided_pin: str | None = Depends(_extract_pin)) -> dict[str, bool]:
         """Return whether a PIN is required and whether the caller is authorized."""
-        return {
-            "pin_required": bool(expected_pin),
-            "authorized": _is_pin_authorized(expected_pin, provided_pin),
-        }
+        if not expected_pin:
+            return {"pin_required": False, "authorized": True}
+        client_ip = _client_ip_from_http(request)
+        if _is_rate_limited(client_ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many invalid PIN attempts; try again later",
+            )
+        authorized = _is_pin_authorized(expected_pin, provided_pin)
+        if authorized:
+            _clear_pin_failures(client_ip)
+        elif provided_pin is not None:
+            _record_pin_failure(client_ip)
+        return {"pin_required": True, "authorized": authorized}
 
     @app.get("/api/status", dependencies=[Depends(_require_auth)])
-    async def get_status() -> dict[str, Any]:
+    def get_status() -> dict[str, Any]:
         """Return the latest telemetry snapshot."""
         return session.get_status().to_dict()
 
     @app.post("/api/lease/acquire", dependencies=[Depends(_require_auth)])
-    async def lease_acquire(body: _LeaseAcquireRequest) -> JSONResponse:
+    def lease_acquire(body: _LeaseAcquireRequest) -> JSONResponse:
         """Acquire the single-operator control lease, optionally forcing a takeover."""
         client_id = body.client_id.strip()
         if not client_id:
@@ -229,7 +299,7 @@ def create_app(
         )
 
     @app.post("/api/lease/release", dependencies=[Depends(_require_auth)])
-    async def lease_release(body: _ClientRequest) -> JSONResponse:
+    def lease_release(body: _ClientRequest) -> JSONResponse:
         """Release the control lease if held by the requesting client."""
         client_id = body.client_id.strip()
         if not client_id:
@@ -238,7 +308,7 @@ def create_app(
         return _action_response(True, "Control lease released")
 
     @app.post("/api/estop", dependencies=[Depends(_require_auth)])
-    async def estop(body: _OptionalClientRequest | None = Body(default=None)) -> JSONResponse:
+    def estop(body: _OptionalClientRequest | None = Body(default=None)) -> JSONResponse:
         """Engage E-STOP pose hold unconditionally regardless of lease ownership."""
         client_id = body.client_id if body is not None else None
         snap = session.trigger_estop(client_id)
@@ -248,13 +318,13 @@ def create_app(
         )
 
     @app.post("/api/estop/clear", dependencies=[Depends(_require_auth)])
-    async def estop_clear(body: _ClientRequest) -> JSONResponse:
+    def estop_clear(body: _ClientRequest) -> JSONResponse:
         """Clear E-STOP pose hold if the caller holds the control lease."""
         ok, msg = session.clear_estop(body.client_id)
         return _action_response(ok, msg)
 
     @app.post("/api/torque", dependencies=[Depends(_require_auth)])
-    async def set_torque(body: _TorqueRequest) -> JSONResponse:
+    def set_torque(body: _TorqueRequest) -> JSONResponse:
         """Enable or disable motor torque (disabling requires explicit confirmation)."""
         if not body.enabled and not body.confirmed:
             return _action_response(
@@ -266,37 +336,37 @@ def create_app(
         return _action_response(ok, msg)
 
     @app.post("/api/home", dependencies=[Depends(_require_auth)])
-    async def go_home(body: _ClientRequest) -> JSONResponse:
+    def go_home(body: _ClientRequest) -> JSONResponse:
         """Move the robot smoothly to its configured home joint pose."""
         ok, msg = session.go_home(body.client_id)
         return _action_response(ok, msg)
 
     @app.post("/api/record/start", dependencies=[Depends(_require_auth)])
-    async def record_start(body: _RecordStartRequest) -> JSONResponse:
+    def record_start(body: _RecordStartRequest) -> JSONResponse:
         """Start recording a new dataset episode."""
         ok, msg = session.record_start(body.client_id, task=body.task, repo_id=body.repo_id)
         return _action_response(ok, msg)
 
     @app.post("/api/record/save", dependencies=[Depends(_require_auth)])
-    async def record_save(body: _ClientRequest) -> JSONResponse:
+    def record_save(body: _ClientRequest) -> JSONResponse:
         """Stop and save the active dataset episode to disk."""
         ok, msg = session.record_save(body.client_id)
         return _action_response(ok, msg)
 
     @app.post("/api/record/discard", dependencies=[Depends(_require_auth)])
-    async def record_discard(body: _ClientRequest) -> JSONResponse:
+    def record_discard(body: _ClientRequest) -> JSONResponse:
         """Stop and discard the active dataset episode buffer."""
         ok, msg = session.record_discard(body.client_id)
         return _action_response(ok, msg)
 
     @app.post("/api/record/push", dependencies=[Depends(_require_auth)])
-    async def record_push(body: _ClientRequest) -> JSONResponse:
+    def record_push(body: _ClientRequest) -> JSONResponse:
         """Push the recorded local dataset to Hugging Face Hub."""
         ok, msg = session.record_push_to_hub(body.client_id)
         return _action_response(ok, msg)
 
     @app.post("/api/policy/load", dependencies=[Depends(_require_auth)])
-    async def policy_load(body: _PolicyLoadRequest) -> JSONResponse:
+    def policy_load(body: _PolicyLoadRequest) -> JSONResponse:
         """Load a local or Hub policy checkpoint in the background."""
         policy_path = body.policy_path.strip()
         if not policy_path:
@@ -305,13 +375,13 @@ def create_app(
         return _action_response(ok, msg)
 
     @app.post("/api/policy/start", dependencies=[Depends(_require_auth)])
-    async def policy_start(body: _PolicyStartRequest) -> JSONResponse:
+    def policy_start(body: _PolicyStartRequest) -> JSONResponse:
         """Start executing the loaded policy on the arm."""
         ok, msg = session.policy_start(body.client_id, task=body.task)
         return _action_response(ok, msg)
 
     @app.post("/api/policy/stop", dependencies=[Depends(_require_auth)])
-    async def policy_stop(body: _ClientRequest) -> JSONResponse:
+    def policy_stop(body: _ClientRequest) -> JSONResponse:
         """Stop executing the running policy."""
         ok, msg = session.policy_stop(body.client_id)
         return _action_response(ok, msg)
@@ -325,9 +395,9 @@ def create_app(
         interval = 1.0 / max(config.stream_fps, 1.0)
 
         async def frame_generator() -> AsyncIterator[bytes]:
-            """Yield multipart JPEG chunks until the client disconnects."""
+            """Yield multipart JPEG chunks until the client disconnects or server shuts down."""
             try:
-                while True:
+                while not shutdown_event.is_set():
                     if await request.is_disconnected():
                         break
                     frame = session.get_latest_jpeg(cam_name)
@@ -362,41 +432,71 @@ def create_app(
     ) -> None:
         """Bidirectional WebSocket for 10 Hz telemetry and real-time teleop/E-STOP commands."""
         await websocket.accept()
-        if not _is_pin_authorized(expected_pin, pin):
-            await websocket.close(code=4401, reason="Invalid or missing PIN")
+        origin = websocket.headers.get("origin")
+        host = websocket.headers.get("host")
+        if not _is_origin_allowed(origin, host):
+            await websocket.close(code=4403, reason="Cross-origin WebSocket rejected")
             return
+        client_ip = websocket.client.host if websocket.client is not None else "unknown"
+        if expected_pin:
+            if _is_rate_limited(client_ip):
+                await websocket.close(code=4429, reason="Too many invalid PIN attempts")
+                return
+            if not _is_pin_authorized(expected_pin, pin):
+                _record_pin_failure(client_ip)
+                await websocket.close(code=4401, reason="Invalid or missing PIN")
+                return
+            _clear_pin_failures(client_ip)
 
         resolved_id = _resolve_client_id(client_id)
-        send_lock = asyncio.Lock()
+        gen = ws_gen.get(resolved_id, 0) + 1
+        ws_gen[resolved_id] = gen
+        out_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
 
-        async def telemetry_sender() -> None:
-            """Push telemetry snapshots at 10 Hz while the socket remains open."""
+        async def writer_loop() -> None:
+            """Serialize outbound WebSocket messages without blocking the receive loop."""
             try:
-                while True:
-                    async with send_lock:
-                        await websocket.send_json(
-                            {"type": "telemetry", "data": session.get_status().to_dict()}
-                        )
-                    await asyncio.sleep(0.1)
+                while not shutdown_event.is_set():
+                    payload = await out_queue.get()
+                    await websocket.send_json(payload)
             except asyncio.CancelledError:
                 return
             except Exception:
+                with contextlib.suppress(Exception):
+                    await websocket.close()
+
+        def enqueue_priority(payload: dict[str, Any]) -> None:
+            """Queue a high-priority message (pong/estop), dropping the oldest item if full."""
+            if out_queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    out_queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                out_queue.put_nowait(payload)
+
+        async def telemetry_sender() -> None:
+            """Enqueue telemetry snapshots at 10 Hz while the socket remains open."""
+            try:
+                while not shutdown_event.is_set():
+                    if not out_queue.full():
+                        out_queue.put_nowait({"type": "telemetry", "data": session.get_status().to_dict()})
+                    await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
                 return
 
+        writer_task = asyncio.create_task(writer_loop())
         telemetry_task = asyncio.create_task(telemetry_sender())
         try:
-            while True:
+            while not shutdown_event.is_set():
                 raw_text = await websocket.receive_text()
                 try:
                     msg = json.loads(raw_text)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError, TypeError, RecursionError, OverflowError):
                     continue
                 if not isinstance(msg, dict):
                     continue
                 msg_type = msg.get("type")
                 if msg_type == "ping":
-                    async with send_lock:
-                        await websocket.send_json({"type": "pong", "t": msg.get("t")})
+                    enqueue_priority({"type": "pong", "t": msg.get("t")})
                 elif msg_type == "ee":
                     cmd_ee = TeleopEECommand.from_dict(msg)
                     session.submit_ee_command(resolved_id, cmd_ee)
@@ -405,15 +505,19 @@ def create_app(
                     session.submit_joints_command(resolved_id, cmd_joints)
                 elif msg_type == "estop":
                     snap = session.trigger_estop(resolved_id)
-                    async with send_lock:
-                        await websocket.send_json({"type": "telemetry", "data": snap.to_dict()})
+                    enqueue_priority({"type": "telemetry", "data": snap.to_dict()})
         except WebSocketDisconnect:
             pass
         finally:
             telemetry_task.cancel()
+            writer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await telemetry_task
-            session.on_client_disconnect(resolved_id)
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer_task
+            if ws_gen.get(resolved_id) == gen:
+                ws_gen.pop(resolved_id, None)
+                session.on_client_disconnect(resolved_id)
 
     return app
 
@@ -427,4 +531,11 @@ def run_server(session: SessionController, config: RemoteTeleopConfig) -> None:
     """
     require_package("uvicorn", extra="remote_teleop")
     app = create_app(session=session, config=config, manage_lifecycle=False)
-    uvicorn.run(app, host=config.host, port=config.http_port, log_level="info")
+    uvicorn.run(
+        app,
+        host=config.host,
+        port=config.http_port,
+        log_level="info",
+        access_log=not bool(config.pin),
+        timeout_graceful_shutdown=2,
+    )

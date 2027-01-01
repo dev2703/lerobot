@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import socket
 import sys
 from collections.abc import Sequence
+from types import FrameType
 
 from lerobot.remote_teleop import (
     RemoteTeleopConfig,
@@ -181,10 +183,16 @@ def config_from_args(args: argparse.Namespace) -> RemoteTeleopConfig:
         watchdog_timeout_s=args.watchdog_timeout_s,
         max_relative_target_deg=args.max_relative_target_deg,
     )
+    pin: str | None = None
+    if args.pin is not None:
+        stripped_pin = args.pin.strip()
+        if not stripped_pin:
+            raise SystemExit("ERROR: --pin must not be blank or whitespace-only.")
+        pin = stripped_pin
     return RemoteTeleopConfig(
         host=args.host,
         http_port=args.http_port,
-        pin=args.pin or None,
+        pin=pin,
         dry_run=bool(args.dry_run),
         robot_port=args.robot_port,
         robot_id=args.robot_id,
@@ -222,7 +230,15 @@ def _print_banner(config: RemoteTeleopConfig, session: RemoteTeleopSession) -> N
         ik_label = "fallback simplified IK (pass --urdf to use SO-101 URDF)"
     else:
         ik_label = f"Placo URDF ({urdf})" if urdf is not None else "Placo URDF"
-    pin_label = "ENABLED" if config.pin else "disabled (private Tailscale only)"
+    pin_label = (
+        "ENABLED"
+        if config.pin
+        else (
+            "DISABLED (WARNING: binding non-loopback without --pin!)"
+            if config.host not in ("127.0.0.1", "localhost", "::1")
+            else "disabled (loopback only)"
+        )
+    )
     dataset_loc = config.dataset_root or "~/.cache/huggingface/lerobot"
 
     print(
@@ -264,6 +280,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = config_from_args(args)
     session = RemoteTeleopSession(config)
     session.start()
+
+    def _handle_termination(signum: int, _frame: FrameType | None) -> None:
+        """Raise KeyboardInterrupt so the finally block stops the session and finalizes datasets."""
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _handle_termination)
+
     try:
         _print_banner(config, session)
         run_server(session, config)
