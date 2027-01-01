@@ -1,0 +1,11 @@
+{
+  "name": "SO-101 Remote Teleop",
+  "short_name": "SO-101",
+  "description": "Mobile remote teleoperation, dataset recording, and policy rollout console for SO-101.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f14",
+  "theme_color": "#0b0f14"
+}

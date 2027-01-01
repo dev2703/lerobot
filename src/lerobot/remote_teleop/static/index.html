@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="SO-101">
+  <meta name="theme-color" content="#0b0f14">
+  <title>SO-101 Remote Teleop</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Telemetry & Lease Status Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="mode-badge" class="mode-badge" data-mode="idle">IDLE</span>
+        <span id="dry-run-pill" class="pill pill-warn hidden">DRY RUN</span>
+        <span id="ws-badge" class="ws-badge" data-state="disconnected">
+          <span class="ws-dot"></span>
+          <span id="ws-label">OFFLINE</span>
+          <span id="rtt-label" class="mono"></span>
+        </span>
+        <span id="hz-badge" class="hz-badge mono">0.0 Hz</span>
+      </div>
+      <div class="topbar-right">
+        <span id="lease-badge" class="lease-badge" data-owned="false">VIEW ONLY</span>
+        <button id="lease-btn" type="button" class="btn btn-sm btn-primary">Take Control</button>
+      </div>
+    </header>
+
+    <!-- Live MJPEG Camera Stage + Telemetry Overlays -->
+    <section class="video-panel" aria-label="Live camera feeds">
+      <div class="video-toolbar">
+        <div class="segmented" role="group" aria-label="Camera view">
+          <button type="button" class="seg-btn active" data-cam-mode="top">Top</button>
+          <button type="button" class="seg-btn" data-cam-mode="wrist">Wrist</button>
+          <button type="button" class="seg-btn" data-cam-mode="both">Both</button>
+        </div>
+        <div id="ee-pose-readout" class="ee-readout mono" aria-label="End-effector pose">
+          X -- Y -- Z --
+        </div>
+      </div>
+
+      <div id="video-stage" class="video-stage mode-top">
+        <div id="cam-slot-top" class="cam-slot">
+          <span class="cam-tag">TOP</span>
+          <img id="img-top" alt="Top camera stream" decoding="async">
+          <div class="cam-empty hidden" id="empty-top">Camera unavailable</div>
+        </div>
+        <div id="cam-slot-wrist" class="cam-slot hidden">
+          <span class="cam-tag">WRIST</span>
+          <img id="img-wrist" alt="Wrist camera stream" decoding="async">
+          <div class="cam-empty hidden" id="empty-wrist">Camera unavailable</div>
+        </div>
+
+        <div id="video-overlays" class="video-overlays">
+          <div id="ik-warning-banner" class="overlay-banner banner-warn hidden"></div>
+          <div id="watchdog-banner" class="overlay-banner banner-info hidden">
+            Watchdog hold: dead-man input timed out
+          </div>
+          <div id="takeover-toast" class="overlay-banner banner-accent hidden">
+            Manual takeover interrupted policy
+          </div>
+          <div id="error-banner" class="overlay-banner banner-danger hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Primary Control Tabs -->
+    <nav class="tab-bar" role="tablist" aria-label="Control modes">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="ee">EE Teleop</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="joints">Joints</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="record">Record</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="policy">Policy</button>
+    </nav>
+
+    <!-- Tab Panels -->
+    <main class="tab-panels">
+      <!-- Tab 1: End-Effector Teleop -->
+      <section id="tab-ee" class="tab-panel active" role="tabpanel">
+        <div class="ee-header-row">
+          <span class="section-hint">Hold to move &middot; release holds pose</span>
+          <div class="segmented speed-group" role="group" aria-label="Speed multiplier">
+            <button type="button" class="seg-btn" data-speed="0.5">0.5&times;</button>
+            <button type="button" class="seg-btn active" data-speed="1.0">1.0&times;</button>
+            <button type="button" class="seg-btn" data-speed="1.5">1.5&times;</button>
+          </div>
+        </div>
+
+        <div class="ee-cockpit">
+          <!-- Left: Virtual XY Joystick -->
+          <div class="joystick-col">
+            <div class="control-label">XY Translate</div>
+            <div id="xy-pad" class="xy-pad" aria-label="XY joystick">
+              <span class="axis-label axis-n">FWD</span>
+              <span class="axis-label axis-s">BACK</span>
+              <span class="axis-label axis-w">L</span>
+              <span class="axis-label axis-e">R</span>
+              <div class="xy-crosshair-h"></div>
+              <div class="xy-crosshair-v"></div>
+              <div id="xy-knob" class="xy-knob"></div>
+            </div>
+          </div>
+
+          <!-- Right: Vertical Z Pad + Wrist Momentary Buttons -->
+          <div class="z-wrist-col">
+            <div class="z-col">
+              <div class="control-label">Z Height</div>
+              <div id="z-pad" class="z-pad" aria-label="Z height slider">
+                <span class="axis-label z-up">UP</span>
+                <span class="axis-label z-down">DN</span>
+                <div class="z-center-line"></div>
+                <div id="z-knob" class="z-knob"></div>
+              </div>
+            </div>
+
+            <div class="wrist-col">
+              <div class="control-label">Wrist Pitch</div>
+              <div class="hold-pair">
+                <button type="button" class="btn btn-hold" data-wrist="pitch" data-dir="-1">Pitch &minus;</button>
+                <button type="button" class="btn btn-hold" data-wrist="pitch" data-dir="1">Pitch +</button>
+              </div>
+              <div class="control-label">Wrist Roll</div>
+              <div class="hold-pair">
+                <button type="button" class="btn btn-hold" data-wrist="roll" data-dir="-1">Roll &minus;</button>
+                <button type="button" class="btn btn-hold" data-wrist="roll" data-dir="1">Roll +</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="gripper-row">
+          <div class="slider-meta">
+            <label for="ee-gripper-slider">Gripper</label>
+            <span id="ee-gripper-val" class="mono">50%</span>
+          </div>
+          <input id="ee-gripper-slider" type="range" min="0" max="100" step="1" value="50" class="range-input">
+        </div>
+      </section>
+
+      <!-- Tab 2: Direct Joint Sliders -->
+      <section id="tab-joints" class="tab-panel" role="tabpanel">
+        <div class="joints-list" id="joints-list"></div>
+      </section>
+
+      <!-- Tab 3: Dataset Recording -->
+      <section id="tab-record" class="tab-panel" role="tabpanel">
+        <div class="card-stack">
+          <div class="field-group">
+            <label for="rec-task">Task Description</label>
+            <input id="rec-task" type="text" class="text-input" placeholder="e.g. pick and place red cube" autocomplete="off">
+          </div>
+          <div class="field-group">
+            <label for="rec-repo">Dataset Repo ID</label>
+            <input id="rec-repo" type="text" class="text-input mono" placeholder="local/so101_remote_teleop" autocomplete="off">
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-box">
+              <span class="stat-label">State</span>
+              <span id="rec-state" class="stat-val">IDLE</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Episodes</span>
+              <span id="rec-episodes" class="stat-val mono">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Frames</span>
+              <span id="rec-frames" class="stat-val mono">0</span>
+            </div>
+          </div>
+
+          <div class="btn-grid-2">
+            <button id="btn-rec-start" type="button" class="btn btn-primary">Start Rec</button>
+            <button id="btn-rec-save" type="button" class="btn btn-success">Save Ep</button>
+            <button id="btn-rec-discard" type="button" class="btn btn-warn">Discard</button>
+            <button id="btn-rec-push" type="button" class="btn btn-secondary">Push to Hub</button>
+          </div>
+
+          <div id="rec-status-msg" class="status-note hidden"></div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Policy Rollout -->
+      <section id="tab-policy" class="tab-panel" role="tabpanel">
+        <div class="card-stack">
+          <div class="field-group">
+            <label for="pol-path">Checkpoint Path or HF Repo ID</label>
+            <div class="input-with-btn">
+              <input id="pol-path" type="text" class="text-input mono" placeholder="user/so101_act or /path/to/checkpoint" autocomplete="off">
+              <button id="btn-pol-load" type="button" class="btn btn-primary">Load Policy</button>
+            </div>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-box">
+              <span class="stat-label">Status</span>
+              <span id="pol-state" class="stat-val">UNLOADED</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Type / Device</span>
+              <span id="pol-meta" class="stat-val mono">--</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Steps</span>
+              <span id="pol-steps" class="stat-val mono">0</span>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="pol-task">Task Override (optional)</label>
+            <input id="pol-task" type="text" class="text-input" placeholder="Leave blank for default task" autocomplete="off">
+          </div>
+
+          <div class="btn-grid-2">
+            <button id="btn-pol-start" type="button" class="btn btn-success">Start Policy</button>
+            <button id="btn-pol-stop" type="button" class="btn btn-secondary">Stop Policy</button>
+          </div>
+
+          <div class="takeover-callout">
+            Touch any joystick or joint slider to take over instantly.
+          </div>
+          <div id="pol-error-msg" class="status-note status-note-danger hidden"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Persistent Safety Bar (Always Visible) -->
+    <footer class="safety-bar" aria-label="Safety controls">
+      <button id="btn-home" type="button" class="btn btn-safety btn-secondary">HOME</button>
+      <button id="btn-clear-estop" type="button" class="btn btn-safety btn-warn hidden">CLEAR E-STOP</button>
+      <button id="btn-torque" type="button" class="btn btn-safety btn-secondary">TORQUE OFF</button>
+      <button id="btn-estop" type="button" class="btn btn-estop">E-STOP</button>
+    </footer>
+  </div>
+
+  <!-- PIN Authentication Modal -->
+  <div id="pin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+    <form id="pin-form" class="modal-card">
+      <h2 id="pin-title">SO-101 Teleop Access</h2>
+      <p class="modal-desc">Enter the session access PIN to view streams and control the arm.</p>
+      <input id="pin-input" type="password" inputmode="numeric" class="text-input mono" placeholder="Enter PIN" autocomplete="off" required>
+      <p id="pin-error" class="modal-error hidden">Invalid PIN. Please try again.</p>
+      <button type="submit" class="btn btn-primary btn-block">Unlock Console</button>
+    </form>
+  </div>
+
+  <!-- Lease Takeover Confirmation Modal -->
+  <div id="steal-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="steal-title">
+    <div class="modal-card">
+      <h2 id="steal-title">Control Held by Another Client</h2>
+      <p class="modal-desc">
+        Active lease holder: <span id="steal-holder-name" class="mono"></span>.
+        Forcing takeover will immediately zero their input and assign control to this device.
+      </p>
+      <div class="modal-actions">
+        <button id="btn-steal-cancel" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="btn-steal-confirm" type="button" class="btn btn-warn">Take Control</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Torque Off Safety Confirmation Modal -->
+  <div id="torque-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="torque-title">
+    <div class="modal-card">
+      <h2 id="torque-title">Disable Motor Torque?</h2>
+      <p class="modal-desc">
+        Disabling torque removes holding power from all SO-101 joints. Support the arm before confirming so it does not drop under gravity.
+      </p>
+      <div class="modal-actions">
+        <button id="btn-torque-cancel" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="btn-torque-confirm" type="button" class="btn btn-danger">Confirm Torque Off</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
